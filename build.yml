@@ -1,0 +1,95 @@
+name: build-wxhelper
+
+# 编译修复版 wxhelper.dll（dev-3.9.5.81）
+#
+# 关键点：
+#   1. 用 dev-3.9.5.81 分支（含 #541 HTTP 推送死锁修复）
+#   2. **不用 git submodule**（spdlog 子模块在 fork/zip 里是空的）
+#      → 用 vcpkg 装 spdlog，并注释掉原 CMakeLists 的 add_subdirectory(spdlog)
+#   3. 产物路径按实际情况搜索
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout upstream (dev-3.9.5.81)
+        uses: actions/checkout@v4
+        with:
+          repository: ttttupup/wxhelper
+          ref: dev-3.9.5.81
+          submodules: false
+
+      - name: Verify #541 fix present
+        shell: pwsh
+        run: |
+          $c = Get-Content "src/http_client.cc" -Raw
+          if ($c -notmatch 'Data \*data = \(Data \*\)fn_data') {
+            Write-Error "http_client.cc 不含 #541 修复，中止"
+            exit 1
+          }
+          Write-Host "OK: 已含修复（Data 用指针）"
+
+      - name: Patch CMakeLists (drop spdlog submodule)
+        shell: pwsh
+        run: |
+          $f = "CMakeLists.txt"
+          $c = Get-Content $f -Raw
+          # 注释掉子模块方式引入 spdlog
+          $c = $c -replace 'add_subdirectory\(spdlog\)', '# add_subdirectory(spdlog)  # 用 vcpkg 提供'
+          # 改用 find_package
+          if ($c -notmatch 'find_package\(spdlog') {
+            $c = $c -replace 'find_package\(nlohmann_json CONFIG REQUIRED\)', "find_package(nlohmann_json CONFIG REQUIRED)`nfind_package(spdlog CONFIG REQUIRED)"
+          }
+          Set-Content -Path $f -Value $c -Encoding utf8
+          Write-Host "--- patched CMakeLists.txt ---"
+          Get-Content $f | Select-String -Pattern 'spdlog|nlohmann' | ForEach-Object { $_.Line }
+
+      - name: Install vcpkg deps
+        shell: pwsh
+        run: |
+          vcpkg install nlohmann-json:x64-windows spdlog:x64-windows detours:x64-windows
+          Write-Host "VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT"
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release --verbose
+
+      - name: Locate dll
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "=== 所有 wxhelper.dll ==="
+          Get-ChildItem -Recurse -Filter "wxhelper.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host $_.FullName "  " $_.Length " bytes"
+          }
+          Write-Host "=== build 目录顶层 ==="
+          Get-ChildItem build -ErrorAction SilentlyContinue | Select-Object Name
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wxhelper-3.9.5.81-x64
+          path: |
+            build/**/wxhelper.dll
+            build/**/*.dll
+          if-no-files-found: error
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/CMakeFiles/CMakeOutput.log
+            build/CMakeFiles/CMakeError.log
+          if-no-files-found: ignore
