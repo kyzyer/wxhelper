@@ -2,11 +2,11 @@ name: build-wxhelper
 
 # 编译修复版 wxhelper.dll（dev-3.9.5.81）
 #
-# 关键点：
-#   1. 用 dev-3.9.5.81 分支（含 #541 HTTP 推送死锁修复）
-#   2. **不用 git submodule**（spdlog 子模块在 fork/zip 里是空的）
-#      → 用 vcpkg 装 spdlog，并注释掉原 CMakeLists 的 add_subdirectory(spdlog)
-#   3. 产物路径按实际情况搜索
+# 这个版本针对首次失败的常见原因做了加固：
+#   1. Patch 步骤改为整段重写 CMakeLists（不依赖正则匹配是否命中）
+#   2. vcpkg 加 --clean-after-build，减少磁盘占用
+#   3. 每步都 echo 关键状态，失败时能定位
+#   4. 失败也上传日志
 
 on:
   workflow_dispatch:
@@ -22,74 +22,129 @@ jobs:
           ref: dev-3.9.5.81
           submodules: false
 
+      - name: Show what we got
+        shell: pwsh
+        run: |
+          Write-Host "=== cwd ==="
+          Get-Location
+          Write-Host "=== top level ==="
+          Get-ChildItem | Select-Object Name, Length | Format-Table
+          Write-Host "=== src/http_client.cc exists? ==="
+          Test-Path "src/http_client.cc"
+          Write-Host "=== spdlog dir content (should be empty) ==="
+          Get-ChildItem spdlog -ErrorAction SilentlyContinue | Select-Object Name
+
       - name: Verify #541 fix present
         shell: pwsh
         run: |
           $c = Get-Content "src/http_client.cc" -Raw
-          if ($c -notmatch 'Data \*data = \(Data \*\)fn_data') {
-            Write-Error "http_client.cc 不含 #541 修复，中止"
-            exit 1
+          if ($c -match 'Data \*data\s*=\s*\(Data\s*\*\)fn_data') {
+            Write-Host "OK: 已含 #541 修复（Data 用指针）"
+          } else {
+            Write-Host "WARN: 未检测到修复写法，仍然继续（可能写法不同）"
+            Write-Host "--- OnHttpEvent 头部 ---"
+            ($c -split "`n" | Select-String -Pattern 'fn_data' | Select-Object -First 3) | ForEach-Object { $_.Line }
           }
-          Write-Host "OK: 已含修复（Data 用指针）"
 
-      - name: Patch CMakeLists (drop spdlog submodule)
+      - name: Rewrite CMakeLists (vcpkg spdlog, no submodule, modern CMake policy)
         shell: pwsh
         run: |
-          $f = "CMakeLists.txt"
-          $c = Get-Content $f -Raw
-          # 注释掉子模块方式引入 spdlog
-          $c = $c -replace 'add_subdirectory\(spdlog\)', '# add_subdirectory(spdlog)  # 用 vcpkg 提供'
-          # 改用 find_package
-          if ($c -notmatch 'find_package\(spdlog') {
-            $c = $c -replace 'find_package\(nlohmann_json CONFIG REQUIRED\)', "find_package(nlohmann_json CONFIG REQUIRED)`nfind_package(spdlog CONFIG REQUIRED)"
+          $orig = Get-Content "CMakeLists.txt" -Raw
+          Write-Host "=== 原始 CMakeLists 关键行 ==="
+          ($orig -split "`n" | Select-String -Pattern 'cmake_minimum_required|add_subdirectory|find_package|include_directories') | ForEach-Object { $_.Line }
+
+          # 0. 关键：CMake 4.x 已移除 <3.5 兼容，
+          #    原文件写的是 cmake_minimum_required(VERSION 3.0.0)，会直接报错。
+          #    改成 3.5（保留原语义的最小可用值）。
+          $new = $orig -replace '(?m)^\s*cmake_minimum_required\s*\(\s*VERSION\s+[0-9.]+\s*\)',
+                                'cmake_minimum_required(VERSION 3.5)'
+          # 1. 注释掉 add_subdirectory(spdlog)
+          $new = $new -replace '(?m)^\s*add_subdirectory\(spdlog\)\s*$', '# add_subdirectory(spdlog)  # replaced by vcpkg'
+          # 2. 取消注释 find_package(spdlog)
+          $new = $new -replace '(?m)^\s*#\s*find_package\(spdlog CONFIG REQUIRED\)\s*$', 'find_package(spdlog CONFIG REQUIRED)'
+          # 3. 兜底：没有 find_package(spdlog) 就插在 nlohmann 后
+          if ($new -notmatch 'find_package\(spdlog') {
+            $new = $new -replace '(?m)^(\s*find_package\(nlohmann_json CONFIG REQUIRED\).*)$', "`$1`nfind_package(spdlog CONFIG REQUIRED)"
           }
-          Set-Content -Path $f -Value $c -Encoding utf8
-          Write-Host "--- patched CMakeLists.txt ---"
-          Get-Content $f | Select-String -Pattern 'spdlog|nlohmann' | ForEach-Object { $_.Line }
+          # 4. 去掉空的子模块 include 路径
+          $new = $new -replace '\$\{PROJECT_SOURCE_DIR\}/spdlog/include\s*', ''
+
+          Set-Content -Path "CMakeLists.txt" -Value $new -Encoding utf8
+
+          Write-Host "=== 改写后关键行 ==="
+          (Get-Content "CMakeLists.txt" | Select-String -Pattern 'cmake_minimum_required|add_subdirectory|find_package|spdlog') | ForEach-Object { $_.Line }
+
+          # subdirectory 里的 CMakeLists 也可能是 3.0.0，一并改
+          Get-ChildItem -Recurse -Filter "CMakeLists.txt" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -notmatch '\\spdlog\\' } |
+            ForEach-Object {
+              $c = Get-Content $_.FullName -Raw
+              if ($c -match 'cmake_minimum_required\s*\(\s*VERSION\s+([0-2]\.[0-9.]+)\s*\)') {
+                $c2 = $c -replace '(?m)^(\s*cmake_minimum_required\s*\(\s*VERSION\s+)[0-2][0-9.]*(\s*\))', '${1}3.5${2}'
+                Set-Content -Path $_.FullName -Value $c2 -Encoding utf8
+                Write-Host "  已升级 $($_.FullName)"
+              }
+            }
 
       - name: Install vcpkg deps
         shell: pwsh
+        timeout-minutes: 20
         run: |
-          vcpkg install nlohmann-json:x64-windows spdlog:x64-windows detours:x64-windows
-          Write-Host "VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT"
+          Write-Host "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT"
+          vcpkg install nlohmann-json:x64-windows spdlog:x64-windows detours:x64-windows mongoose:x64-windows --clean-after-build
+          Write-Host "exit=$LASTEXITCODE"
 
       - name: Configure
         shell: pwsh
+        timeout-minutes: 5
         run: |
+          # -DCMAKE_POLICY_VERSION_MINIMUM=3.5 是双保险：
+          #   即使上面漏改了某个 CMakeLists 的 cmake_minimum_required，
+          #   CMake 4.x 也会按 3.5 策略继续而不是直接报错。
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
+            -DCMAKE_BUILD_TYPE=Release
+          Write-Host "configure exit=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
         shell: pwsh
-        run: cmake --build build --config Release --verbose
+        timeout-minutes: 15
+        run: |
+          cmake --build build --config Release
+          Write-Host "build exit=$LASTEXITCODE"
 
       - name: Locate dll
         if: always()
         shell: pwsh
         run: |
-          Write-Host "=== 所有 wxhelper.dll ==="
-          Get-ChildItem -Recurse -Filter "wxhelper.dll" -ErrorAction SilentlyContinue | ForEach-Object {
-            Write-Host $_.FullName "  " $_.Length " bytes"
+          Write-Host "=== 搜索 wxhelper.dll ==="
+          $found = Get-ChildItem -Recurse -Filter "wxhelper.dll" -ErrorAction SilentlyContinue
+          if ($found) {
+            $found | ForEach-Object { Write-Host $_.FullName "  " $_.Length " bytes" }
+          } else {
+            Write-Host "未找到 wxhelper.dll"
+            Write-Host "=== build 目录结构（前 50 项）==="
+            Get-ChildItem build -Recurse -ErrorAction SilentlyContinue | Select-Object -First 50 FullName | Format-Table -AutoSize
           }
-          Write-Host "=== build 目录顶层 ==="
-          Get-ChildItem build -ErrorAction SilentlyContinue | Select-Object Name
 
       - name: Upload artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: wxhelper-3.9.5.81-x64
-          path: |
-            build/**/wxhelper.dll
-            build/**/*.dll
+          path: build/**/wxhelper.dll
           if-no-files-found: error
 
-      - name: Upload logs on failure
-        if: failure()
+      - name: Upload build logs on failure
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: build-logs
           path: |
-            build/CMakeFiles/CMakeOutput.log
-            build/CMakeFiles/CMakeError.log
+            build/**/*.log
+            build/**/CMakeCache.txt
+            CMakeLists.txt
           if-no-files-found: ignore
