@@ -3,9 +3,10 @@ name: build-wxhelper
 # 编译修复版 wxhelper.dll（dev-3.9.5.81）
 #
 # 已修问题：
-#   1. CMake 4.x 移除 <3.5 兼容 → 改写 cmake_minimum_required 为 3.5
-#   2. PowerShell 把 "-DXXX=3.5" 拆成 "3" 和 ".5" → **必须加引号**
-#   3. "could not find any instance of Visual Studio" → 用 vswhere 找实例路径
+#   1. CMake 4.x 移除 <3.5 兼容 → 改写 cmake_minimum_required + policy 参数
+#   2. PowerShell 拆断 -DX=3.5 → 数组传参
+#   3. "could not find any instance of Visual Studio"
+#      → 放弃 VS 生成器，改用 msvc-dev-cmd + Ninja（不依赖 VS 实例探测）
 #   4. spdlog 子模块为空 → 用 vcpkg 提供
 
 on:
@@ -13,7 +14,7 @@ on:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022        # 钉住镜像，避免 windows-latest 漂移
     steps:
       - name: Checkout upstream (dev-3.9.5.81)
         uses: actions/checkout@v4
@@ -21,22 +22,6 @@ jobs:
           repository: ttttupup/wxhelper
           ref: dev-3.9.5.81
           submodules: false
-
-      - name: Show environment
-        shell: pwsh
-        run: |
-          Write-Host "=== CMake ==="
-          cmake --version
-          Write-Host "=== vswhere 找 VS 实例 ==="
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            & $vswhere -latest -products * -property installationPath
-            & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          } else {
-            Write-Host "vswhere 不存在"
-          }
-          Write-Host "=== VCPKG ==="
-          Write-Host "VCPKG_INSTALLATION_ROOT=$env:VCPKG_INSTALLATION_ROOT"
 
       - name: Verify #541 fix present
         shell: pwsh
@@ -82,26 +67,32 @@ jobs:
           vcpkg install nlohmann-json:x64-windows spdlog:x64-windows detours:x64-windows mongoose:x64-windows --clean-after-build
           Write-Host "vcpkg exit=$LASTEXITCODE"
 
-      - name: Configure
+      # 关键：加载 MSVC 环境（cl.exe / link.exe / 汇编器进 PATH），
+      # 之后用 Ninja 生成器 —— 完全绕开 "VS 实例探测" 这个坑。
+      - name: Setup MSVC (dev cmd)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure (Ninja)
         shell: pwsh
         timeout-minutes: 10
         run: |
-          # 关键：所有 -D 参数都用引号包起来，
-          # 否则 PowerShell 会把 "=3.5" 里的 ".5" 当独立参数。
-          $args = @(
+          $cmakeArgs = @(
             '-S', '.', '-B', 'build',
-            '-G', 'Visual Studio 17 2022', '-A', 'x64',
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=Release',
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake",
             '-DVCPKG_TARGET_TRIPLET=x64-windows',
             '-DCMAKE_POLICY_VERSION_MINIMUM=3.5'
           )
-          Write-Host "cmake $($args -join ' ')"
-          cmake @args
+          Write-Host "cmake $($cmakeArgs -join ' ')"
+          cmake @cmakeArgs
           $code = $LASTEXITCODE
           Write-Host "configure exit=$code"
           if ($code -ne 0) { exit $code }
 
-      - name: Build
+      - name: Build (Ninja)
         shell: pwsh
         timeout-minutes: 20
         run: |
