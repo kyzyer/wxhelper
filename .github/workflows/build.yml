@@ -111,7 +111,8 @@ jobs:
         timeout-minutes: 30
         run: |
           # 静态三联体：spdlog/fmt 静态编进 dll，目标机无需任何额外运行时
-          vcpkg install nlohmann-json:x64-windows-static spdlog:x64-windows-static detours:x64-windows-static-static --clean-after-build
+          # （detours 本身就是纯静态库，用 x64-windows-static 即可）
+          vcpkg install nlohmann-json:x64-windows-static spdlog:x64-windows-static detours:x64-windows-static --clean-after-build
           Write-Host "vcpkg exit=$LASTEXITCODE"
 
       # 关键：加载 MSVC 环境（cl.exe / link.exe / 汇编器进 PATH），
