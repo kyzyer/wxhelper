@@ -108,9 +108,10 @@ jobs:
 
       - name: Install vcpkg deps
         shell: pwsh
-        timeout-minutes: 25
+        timeout-minutes: 30
         run: |
-          vcpkg install nlohmann-json:x64-windows spdlog:x64-windows detours:x64-windows mongoose:x64-windows --clean-after-build
+          # 静态三联体：spdlog/fmt 静态编进 dll，目标机无需任何额外运行时
+          vcpkg install nlohmann-json:x64-windows-static spdlog:x64-windows-static detours:x64-windows-static-static --clean-after-build
           Write-Host "vcpkg exit=$LASTEXITCODE"
 
       # 关键：加载 MSVC 环境（cl.exe / link.exe / 汇编器进 PATH），
@@ -129,7 +130,7 @@ jobs:
             '-G', 'Ninja',
             '-DCMAKE_BUILD_TYPE=Release',
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake",
-            '-DVCPKG_TARGET_TRIPLET=x64-windows',
+            '-DVCPKG_TARGET_TRIPLET=x64-windows-static',
             '-DCMAKE_POLICY_VERSION_MINIMUM=3.5'
           )
           Write-Host "cmake $($cmakeArgs -join ' ')"
@@ -140,8 +141,11 @@ jobs:
 
       - name: Build (Ninja)
         shell: pwsh
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
+          # 静态链接时 /MT 会让 dll 依赖 VCRUNTIME 静态版（仍需机器上有 UCRT），
+          # 但 spdlog/fmt 会完全编进去。为保持与微信进程的 CRT 一致，
+          # 强制动态 CRT（/MD）+ 静态三方库。
           cmake --build build --config Release
           $code = $LASTEXITCODE
           Write-Host "build exit=$code"
@@ -160,12 +164,34 @@ jobs:
               Select-Object -First 30 | ForEach-Object { Write-Host $_.FullName }
           }
 
+      - name: Collect runtime DLLs (spdlog/fmt are dynamic-linked by vcpkg)
+        if: success()
+        shell: pwsh
+        run: |
+          # 新编译的 wxhelper.dll 导入了 spdlog.dll 和 fmt.dll（vcpkg 动态链接）。
+          # 目标机器上没有这两个文件时 LoadLibrary 会直接失败。
+          # → 把 vcpkg bin 目录里的运行时一起打包。
+          $bin = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin"
+          Write-Host "=== vcpkg bin 内容 ==="
+          Get-ChildItem $bin -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Name }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "$bin\spdlog.dll" "dist\" -Force -ErrorAction SilentlyContinue
+          Copy-Item "$bin\fmt.dll" "dist\" -Force -ErrorAction SilentlyContinue
+          # wxhelper.dll 本体也放进 dist，一次下载全齐
+          $wx = Get-ChildItem -Recurse -Filter "wxhelper.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($wx) { Copy-Item $wx.FullName "dist\" -Force }
+          Write-Host "=== dist 内容 ==="
+          Get-ChildItem dist | ForEach-Object { Write-Host $_.Name "  " $_.Length }
+
       - name: Upload artifact
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: wxhelper-3.9.5.81-x64
-          path: build/**/wxhelper.dll
+          path: |
+            build/**/wxhelper.dll
+            build/**/*.dll
+            dist/*
           if-no-files-found: error
 
       - name: Upload logs on failure
